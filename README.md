@@ -1,5 +1,9 @@
 # SepulchrynScan
 
+[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python)](https://python.org)
+[![Tests](https://img.shields.io/badge/tests-101%20passing-brightgreen)](https://github.com/tinkthemaker/SepulchrynScan)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 > *"Technical depth meets executive clarity."*
 
 **SepulchrynScan** is a modular, AI-assisted vulnerability scanner built as a portfolio project for cybersecurity job demos. It discovers network services, enriches them with authoritative CVE scoring, runs security configuration checks, and produces **dual-output HTML reports** — a technical deep-dive for practitioners and an executive summary for leadership.

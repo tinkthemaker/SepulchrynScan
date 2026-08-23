@@ -9,6 +9,7 @@ and calling it from run_all — do NOT introduce a loader.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import socket
 import ssl
@@ -21,6 +22,39 @@ from cryptography import x509
 from .models import Finding, FindingSource, Host, Severity
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+_TARGET_SESSION = requests.Session()
+# Scans must never inherit proxy settings or .netrc credentials and send them
+# to an untrusted target.
+_TARGET_SESSION.trust_env = False
+_MAX_HTTP_BODY_BYTES = 64 * 1024
+_HTTP_CHUNK_BYTES = 8 * 1024
+
+
+def _url_host(host: str) -> str:
+    """Bracket IPv6 literals when constructing an HTTP URL."""
+    try:
+        return f"[{host}]" if ipaddress.ip_address(host).version == 6 else host
+    except ValueError:
+        return host
+
+
+def _read_limited_text(response: requests.Response) -> str:
+    """Decode at most the configured number of response-body bytes."""
+    body = bytearray()
+    for chunk in response.iter_content(chunk_size=_HTTP_CHUNK_BYTES):
+        if not chunk:
+            continue
+        if isinstance(chunk, str):
+            chunk = chunk.encode(response.encoding or "utf-8", errors="replace")
+        remaining = _MAX_HTTP_BODY_BYTES - len(body)
+        if remaining <= 0:
+            break
+        body.extend(chunk[:remaining])
+        if len(body) >= _MAX_HTTP_BODY_BYTES:
+            break
+    return bytes(body).decode(response.encoding or "utf-8", errors="replace")
+
 
 # ---------------------------------------------------------------------------
 # HTTP security headers
@@ -38,17 +72,22 @@ _REQUIRED_HEADERS: dict[str, Severity] = {
 def _fetch_headers(host_ip: str, port: int) -> dict[str, str] | None:
     """Try HTTPS then HTTP; return response headers dict or None."""
     for scheme in ("https", "http"):
+        response: requests.Response | None = None
         try:
-            url = f"{scheme}://{host_ip}:{port}/"
-            resp = requests.get(
+            url = f"{scheme}://{_url_host(host_ip)}:{port}/"
+            response = _TARGET_SESSION.get(
                 url,
                 timeout=5,
-                verify=False,
-                allow_redirects=True,
+                verify=False,  # noqa: S501 - invalid certificates are scan data
+                allow_redirects=False,
+                stream=True,
             )
-            return dict(resp.headers)
-        except Exception:
+            return dict(response.headers)
+        except requests.RequestException:
             continue
+        finally:
+            if response is not None:
+                response.close()
     return None
 
 
@@ -175,7 +214,7 @@ def _check_tls(host_ip: str, port: int) -> list[Finding]:
                                 port=port,
                             )
                         )
-    except Exception:
+    except (OSError, ValueError):
         # Service does not speak TLS or is unreachable — skip silently
         pass
 
@@ -263,13 +302,18 @@ def admin_panels(host: Host) -> list[Finding]:
         for scheme in ("https", "http"):
             found = False
             for path in _ADMIN_PATHS:
+                response: requests.Response | None = None
                 try:
-                    url = f"{scheme}://{host.ip}:{svc.port}{path}"
-                    resp = requests.get(
-                        url, timeout=5, verify=False, allow_redirects=True
+                    url = f"{scheme}://{_url_host(host.ip)}:{svc.port}{path}"
+                    response = _TARGET_SESSION.get(
+                        url,
+                        timeout=5,
+                        verify=False,  # noqa: S501 - invalid certificates are scan data
+                        allow_redirects=False,
+                        stream=True,
                     )
-                    if resp.status_code == 200:
-                        text = resp.text.lower()
+                    if response.status_code == 200:
+                        text = _read_limited_text(response).lower()
                         hits = sum(1 for m in _ADMIN_MARKERS if m in text)
                         if hits >= 2:
                             findings.append(
@@ -288,8 +332,11 @@ def admin_panels(host: Host) -> list[Finding]:
                             )
                             found = True
                             break
-                except Exception:
+                except requests.RequestException:
                     continue
+                finally:
+                    if response is not None:
+                        response.close()
             if found:
                 break
     return findings

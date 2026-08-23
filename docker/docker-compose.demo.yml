@@ -1,10 +1,14 @@
 services:
   juice-shop:
-    image: bkimminich/juice-shop
+    image: bkimminich/juice-shop:v20.2.0
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     networks:
       - demo
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000"]
       interval: 10s
@@ -23,8 +27,15 @@ services:
     depends_on:
       juice-shop:
         condition: service_healthy
-    # Nmap requires elevated privileges for SYN scans and OS detection.
-    privileged: true
+    # Grant only the network capabilities Nmap needs instead of full host-like
+    # container privilege.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
 
 networks:
   demo:

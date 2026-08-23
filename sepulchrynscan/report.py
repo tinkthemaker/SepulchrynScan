@@ -144,7 +144,7 @@ def render(scan: Scan, out_dir: Path) -> tuple[Path, Path]:
             scan=scan,
             findings=scan.findings,
             hosts=scan.hosts,
-            scan_json=scan.model_dump_json(),
+            scan_json=scan.model_dump(mode="json"),
         ),
         encoding="utf-8",
     )

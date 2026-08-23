@@ -32,6 +32,7 @@ EPSS_API_URL = "https://api.first.org/epss/v1/"
 
 NMAP_TOP_PORTS = 1000
 NMAP_ARGS = f"-sV --top-ports {NMAP_TOP_PORTS} --script vulners"
+NMAP_TIMEOUT_SEC = 900
 
 SEVERITY_WEIGHTS = {
     "Critical": 4.0,

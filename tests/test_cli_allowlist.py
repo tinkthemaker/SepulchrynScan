@@ -36,6 +36,22 @@ class TestTargetAllowed:
     def test_strips_whitespace(self):
         assert target_allowed("  127.0.0.1  ", ["127.0.0.1"]) is True
 
+    def test_rejects_nmap_option_injection_even_if_exactly_allowlisted(self):
+        target = "127.0.0.1 --script=unsafe-script"
+        assert target_allowed(target, [target]) is False
+
+    def test_rejects_multiple_host_tokens_even_if_exactly_allowlisted(self):
+        target = "127.0.0.1 192.168.1.1"
+        assert target_allowed(target, [target]) is False
+
+    def test_rejects_urls_even_if_exactly_allowlisted(self):
+        target = "https://127.0.0.1/"
+        assert target_allowed(target, [target]) is False
+
+    def test_rejects_compact_nmap_ip_range_even_if_exactly_allowlisted(self):
+        target = "192.168.1-2.3"
+        assert target_allowed(target, [target]) is False
+
 
 class TestLoadAllowlist:
     def test_skips_comments_and_blank_lines(self, tmp_path):

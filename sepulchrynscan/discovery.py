@@ -30,8 +30,12 @@ def run(target: str, arguments: str | None = None) -> list[Host]:
     scanner = nmap.PortScanner()
     nmap_args = arguments or config.NMAP_ARGS
     try:
-        scanner.scan(hosts=target, arguments=nmap_args)
-    except nmap.PortScannerError as exc:
+        scanner.scan(
+            hosts=target,
+            arguments=nmap_args,
+            timeout=config.NMAP_TIMEOUT_SEC,
+        )
+    except (nmap.PortScannerError, nmap.PortScannerTimeout) as exc:
         warnings.warn(f"Nmap scan failed for {target}: {exc}")
         return []
 

@@ -143,6 +143,17 @@ class TestRun:
         assert hosts == []
 
     @patch("sepulchrynscan.discovery.nmap.PortScanner")
+    def test_nmap_timeout_returns_empty_with_warning(self, mock_ps):
+        scanner = MagicMock()
+        scanner.scan.side_effect = discovery.nmap.PortScannerTimeout("timed out")
+        mock_ps.return_value = scanner
+
+        with pytest.warns(UserWarning, match="Nmap scan failed"):
+            hosts = discovery.run("127.0.0.1")
+
+        assert hosts == []
+
+    @patch("sepulchrynscan.discovery.nmap.PortScanner")
     def test_multiple_hosts_and_protocols(self, mock_ps):
         scanner = _make_scanner(
             {
@@ -235,3 +246,4 @@ class TestRun:
         mock_ps.return_value = scanner
         discovery.run("127.0.0.1", arguments="-sV -p 3000 --script vulners")
         assert scanner.scan.call_args[1]["arguments"] == "-sV -p 3000 --script vulners"
+        assert scanner.scan.call_args[1]["timeout"] == discovery.config.NMAP_TIMEOUT_SEC

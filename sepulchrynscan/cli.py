@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import os
+import re
 import subprocess
 import sys
 import time
@@ -22,6 +23,9 @@ import requests
 
 from . import checks, config, cve, db, diff, discovery, report
 from .models import Scan, ScanStatus
+
+_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_NMAP_IPV4_RANGE_RE = re.compile(r"^\d{1,3}(?:-\d{1,3})?(?:\.\d{1,3}(?:-\d{1,3})?){3}$")
 
 
 def _uuid() -> str:
@@ -39,20 +43,54 @@ def load_allowlist(path: Path | None = None) -> list[str]:
     ]
 
 
+def _valid_scan_target(target: str) -> bool:
+    """Accept one IP, CIDR, or DNS hostname—not arbitrary Nmap syntax."""
+    if not target or any(char.isspace() for char in target):
+        return False
+
+    try:
+        ipaddress.ip_network(target, strict=False)
+        return True
+    except ValueError:
+        pass
+
+    # Nmap treats compact forms such as 192.168.1-2.3 as address ranges,
+    # although the same characters are legal in a DNS label.
+    if "-" in target and _NMAP_IPV4_RANGE_RE.fullmatch(target):
+        return False
+
+    hostname = target[:-1] if target.endswith(".") else target
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    return 0 < len(ascii_hostname) <= 253 and all(
+        _HOSTNAME_LABEL_RE.fullmatch(label) for label in ascii_hostname.split(".")
+    )
+
+
 def target_allowed(target: str, allowlist: list[str]) -> bool:
     """Return True if `target` matches any allowlist entry.
 
     Matching rules:
-      - Exact string match (hostnames, URLs).
+      - Exact string match (hostnames).
       - If entry is a CIDR and target is an IP, check IP ∈ network.
       - If entry is an IP and target is the same IP, match.
+
+    Targets that contain whitespace, options, URLs, or other Nmap expression
+    syntax are rejected before allowlist matching. ``python-nmap`` tokenizes
+    its ``hosts`` value with ``shlex``, so accepting those strings would let a
+    target alter the Nmap command rather than name a single authorized scope.
     """
     t = target.strip()
+    if not _valid_scan_target(t):
+        return False
     for entry in allowlist:
-        if entry == t:
+        candidate = entry.strip()
+        if candidate == t:
             return True
         try:
-            net = ipaddress.ip_network(entry, strict=False)
+            net = ipaddress.ip_network(candidate, strict=False)
             try:
                 ip = ipaddress.ip_address(t)
                 if ip in net:
@@ -122,8 +160,16 @@ def _cmd_demo(_: argparse.Namespace) -> int:
 
     # Start the demo target (juice-shop only; scanner service is optional)
     print("starting demo target ...")
-    result = subprocess.run(
-        ["docker", "compose", "-f", str(compose_file), "up", "-d", "juice-shop"],
+    result = subprocess.run(  # noqa: S603 - fixed command and local compose path
+        [  # noqa: S607 - Docker is intentionally resolved from the user's PATH
+            "docker",
+            "compose",
+            "-f",
+            str(compose_file),
+            "up",
+            "-d",
+            "juice-shop",
+        ],
         capture_output=True,
         text=True,
     )
@@ -205,7 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("scan", help="run a scan against a target")
     s.add_argument(
-        "target", help="IP, CIDR, hostname, or URL (must be in targets.allowlist)"
+        "target", help="IP, CIDR, or hostname (must be in targets.allowlist)"
     )
     s.add_argument(
         "--offline",

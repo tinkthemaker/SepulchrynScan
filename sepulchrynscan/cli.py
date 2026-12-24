@@ -121,7 +121,17 @@ def _cmd_scan(args: argparse.Namespace, nmap_override: str | None = None) -> int
 
     with db.connect() as conn, db.transaction(conn):
         db.insert_scan(conn, scan)
-        hosts = discovery.run(args.target, arguments=nmap_override)
+        try:
+            hosts = discovery.run(args.target, arguments=nmap_override)
+        except discovery.DiscoveryTimeout as exc:
+            db.update_scan_status(
+                conn,
+                scan.id,
+                ScanStatus.FAILED,
+                completed_at=datetime.now(timezone.utc),
+            )
+            print(f"error: scan {scan.id} failed: {exc}", file=sys.stderr)
+            return 1
         db.insert_hosts(conn, scan.id, hosts)
         cve_findings = cve.enrich(conn, hosts, offline=offline)
         check_findings = checks.run_all(hosts)

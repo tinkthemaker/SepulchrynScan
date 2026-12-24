@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-from sepulchrynscan import config, db
+from sepulchrynscan import config, db, discovery
 from sepulchrynscan.cli import main
 from sepulchrynscan.models import (
     Finding,
@@ -55,6 +55,31 @@ class TestScanOffline:
         exit_code = main(["scan", "127.0.0.1"])
         assert exit_code == 0
         assert mock_enrich.call_args.kwargs.get("offline") is True
+
+
+class TestScanTimeout:
+    @patch("sepulchrynscan.cli.checks.run_all")
+    @patch("sepulchrynscan.discovery.nmap.PortScanner")
+    @patch("sepulchrynscan.cli.load_allowlist", return_value=["127.0.0.1"])
+    def test_timeout_is_recorded_as_failed(
+        self, _allowlist, mock_ps, mock_checks, tmp_path: Path, capsys
+    ):
+        mock_ps.return_value.scan.side_effect = discovery.nmap.PortScannerTimeout(
+            "timed out"
+        )
+        db_path = tmp_path / "scans.db"
+        connect = db.connect
+
+        with patch("sepulchrynscan.cli.db.connect", lambda: connect(db_path=db_path)):
+            exit_code = main(["scan", "127.0.0.1"])
+
+        assert exit_code == 1
+        assert "failed" in capsys.readouterr().err
+        mock_checks.assert_not_called()
+        with connect(db_path=db_path) as conn:
+            scans = db.list_scans(conn)
+        assert [s.status for s in scans] == [ScanStatus.FAILED]
+        assert scans[0].completed_at is not None
 
 
 class TestDiffCommand:

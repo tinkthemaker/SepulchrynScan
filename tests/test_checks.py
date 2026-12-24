@@ -7,11 +7,14 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
+import pytest
 import requests
 
 from sepulchrynscan.checks import (
     _MAX_HTTP_BODY_BYTES,
+    _MAX_REDIRECTS,
     _TARGET_SESSION,
     _check_tls,
     _fetch_headers,
@@ -359,6 +362,49 @@ class TestAdminPanels:
         )
         host = Host(ip="10.0.0.1", services=[Service(port=9000, name="http")])
         assert admin_panels(host) == []
+
+    @pytest.mark.parametrize("location", ["/admin/", "http://10.0.0.1:9000/admin/"])
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
+    def test_follows_redirect_within_scanned_service(self, mock_get, location):
+        def respond(url, **_):
+            if url == "http://10.0.0.1:9000/admin":
+                return MockResponse({"location": location}, status_code=301)
+            if url == "http://10.0.0.1:9000/admin/":
+                return MockResponse({}, body="login username password")
+            raise requests.ConnectionError("refused")
+
+        mock_get.side_effect = respond
+        host = Host(ip="10.0.0.1", services=[Service(port=9000, name="http")])
+
+        assert len(admin_panels(host)) == 1
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "http://10.0.0.2:9000/admin/",
+            "http://10.0.0.1:9001/admin/",
+            "http://10.0.0.1:9000@evil.example/",
+            "//evil.example/admin/",
+            "http://10.0.0.1:bad/",
+            "file:///etc/passwd",
+        ],
+    )
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
+    def test_never_follows_redirect_out_of_scope(self, mock_get, location):
+        mock_get.return_value = MockResponse(
+            {"location": location}, status_code=302, body="login username password"
+        )
+        host = Host(ip="10.0.0.1", services=[Service(port=9000, name="http")])
+
+        assert admin_panels(host) == []
+        for call in mock_get.call_args_list:
+            assert urlsplit(call.args[0]).netloc == "10.0.0.1:9000"
+
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
+    def test_redirect_loop_is_bounded(self, mock_get):
+        mock_get.return_value = MockResponse({"location": "/"}, status_code=302)
+        _fetch_headers("10.0.0.1", 9000)
+        assert mock_get.call_count == _MAX_REDIRECTS + 1
 
     @patch("sepulchrynscan.checks._TARGET_SESSION.get")
     def test_ignores_admin_markers_beyond_body_limit(self, mock_get):

@@ -14,6 +14,7 @@ import re
 import socket
 import ssl
 from datetime import datetime, timezone
+from urllib.parse import urljoin, urlsplit
 
 import requests
 import urllib3
@@ -29,6 +30,8 @@ _TARGET_SESSION = requests.Session()
 _TARGET_SESSION.trust_env = False
 _MAX_HTTP_BODY_BYTES = 64 * 1024
 _HTTP_CHUNK_BYTES = 8 * 1024
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_MAX_REDIRECTS = 5
 
 
 def _url_host(host: str) -> str:
@@ -37,6 +40,49 @@ def _url_host(host: str) -> str:
         return f"[{host}]" if ipaddress.ip_address(host).version == 6 else host
     except ValueError:
         return host
+
+
+def _origin(url: str) -> tuple[str | None, int | None]:
+    """Return the host and port a URL points at."""
+    parts = urlsplit(url)
+    return parts.hostname, parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+
+
+def _get_in_scope(url: str) -> requests.Response:
+    """GET `url`, following redirects only within the scanned host and port.
+
+    A redirect that leaves the scanned service is returned as is, so a target
+    cannot steer the scanner to a system outside the authorized scope.
+    """
+    origin = _origin(url)
+    for hop in range(_MAX_REDIRECTS + 1):
+        response = _TARGET_SESSION.get(
+            url,
+            timeout=5,
+            verify=False,  # noqa: S501 - invalid certificates are scan data
+            allow_redirects=False,
+            stream=True,
+        )
+        location = response.headers.get("location")
+        if (
+            hop == _MAX_REDIRECTS
+            or response.status_code not in _REDIRECT_STATUSES
+            or not location
+        ):
+            break
+        try:
+            next_url = urljoin(url, location)
+            in_scope = (
+                urlsplit(next_url).scheme in ("http", "https")
+                and _origin(next_url) == origin
+            )
+        except ValueError:
+            break
+        if not in_scope:
+            break
+        response.close()
+        url = next_url
+    return response
 
 
 def _read_limited_text(response: requests.Response) -> str:
@@ -75,13 +121,7 @@ def _fetch_headers(host_ip: str, port: int) -> dict[str, str] | None:
         response: requests.Response | None = None
         try:
             url = f"{scheme}://{_url_host(host_ip)}:{port}/"
-            response = _TARGET_SESSION.get(
-                url,
-                timeout=5,
-                verify=False,  # noqa: S501 - invalid certificates are scan data
-                allow_redirects=False,
-                stream=True,
-            )
+            response = _get_in_scope(url)
             return dict(response.headers)
         except requests.RequestException:
             continue
@@ -305,13 +345,7 @@ def admin_panels(host: Host) -> list[Finding]:
                 response: requests.Response | None = None
                 try:
                     url = f"{scheme}://{_url_host(host.ip)}:{svc.port}{path}"
-                    response = _TARGET_SESSION.get(
-                        url,
-                        timeout=5,
-                        verify=False,  # noqa: S501 - invalid certificates are scan data
-                        allow_redirects=False,
-                        stream=True,
-                    )
+                    response = _get_in_scope(url)
                     if response.status_code == 200:
                         text = _read_limited_text(response).lower()
                         hits = sum(1 for m in _ADMIN_MARKERS if m in text)

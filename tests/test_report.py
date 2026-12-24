@@ -5,6 +5,8 @@ Verifies that both HTML files are produced and contain expected content.
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -100,7 +102,13 @@ class TestRender:
         tech, _ = render(scan, tmp_path)
         html = tech.read_text(encoding="utf-8")
         assert 'id="scan-json"' in html
-        assert "abc123" in html
+        embedded = re.search(
+            r'<script type="application/json" id="scan-json">(.*?)</script>',
+            html,
+            re.DOTALL,
+        )
+        assert embedded is not None
+        assert json.loads(embedded.group(1))["id"] == "abc123"
 
     def test_executive_contains_summary_stats(self, tmp_path: Path):
         scan = _sample_scan()
@@ -162,3 +170,18 @@ class TestRender:
         assert tech.exists()
         assert exec_.exists()
         assert "No findings" in tech.read_text(encoding="utf-8")
+
+    def test_report_json_cannot_break_out_of_script_blocks(self, tmp_path: Path):
+        payload = "</script><script>alert('xss')</script>"
+        scan = _sample_scan()
+        scan.target = payload
+        scan.findings[0].host_ip = payload
+
+        tech, exec_ = render(scan, tmp_path)
+        technical_html = tech.read_text(encoding="utf-8")
+        executive_html = exec_.read_text(encoding="utf-8")
+
+        assert payload not in technical_html
+        assert payload not in executive_html
+        assert "\\u003c/script\\u003e" in technical_html
+        assert "\\\\u003c" in executive_html

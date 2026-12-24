@@ -179,9 +179,9 @@
   <script>
     (function() {
       var figures = {
-        'risk-gauge': {{ plotly_figures.risk_gauge | safe }},
-        'severity-bar': {{ plotly_figures.severity_bar | safe }},
-        'top-hosts-bar': {{ plotly_figures.top_hosts_bar | safe }},
+        'risk-gauge': JSON.parse({{ plotly_figures.risk_gauge | tojson }}),
+        'severity-bar': JSON.parse({{ plotly_figures.severity_bar | tojson }}),
+        'top-hosts-bar': JSON.parse({{ plotly_figures.top_hosts_bar | tojson }}),
       };
       Object.keys(figures).forEach(function(id) {
         Plotly.newPlot(id, figures[id].data, figures[id].layout, {responsive: true});

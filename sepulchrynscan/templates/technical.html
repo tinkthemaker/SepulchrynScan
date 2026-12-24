@@ -229,7 +229,7 @@
     </div>
   </div>
 
-  <script type="application/json" id="scan-json">{{ scan_json }}</script>
+  <script type="application/json" id="scan-json">{{ scan_json | tojson }}</script>
   <script>
     (function() {
       // Pretty-print the embedded JSON

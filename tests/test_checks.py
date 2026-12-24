@@ -7,9 +7,15 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
+import pytest
+import requests
 
 from sepulchrynscan.checks import (
+    _MAX_HTTP_BODY_BYTES,
+    _MAX_REDIRECTS,
+    _TARGET_SESSION,
     _check_tls,
     _fetch_headers,
     admin_panels,
@@ -24,9 +30,25 @@ from sepulchrynscan.models import FindingSource, Host, Service, Severity
 class MockResponse:
     """Minimal stand-in for requests.Response."""
 
-    def __init__(self, headers: dict[str, str], status_code: int = 200):
+    def __init__(
+        self,
+        headers: dict[str, str],
+        status_code: int = 200,
+        body: str = "",
+    ):
         self.headers = headers
         self.status_code = status_code
+        self.encoding = "utf-8"
+        self.body = body
+        self.closed = False
+
+    def iter_content(self, chunk_size: int):
+        encoded = self.body.encode(self.encoding)
+        for start in range(0, len(encoded), chunk_size):
+            yield encoded[start : start + chunk_size]
+
+    def close(self):
+        self.closed = True
 
 
 # ---------------------------------------------------------------------------
@@ -35,27 +57,34 @@ class MockResponse:
 
 
 class TestFetchHeaders:
-    @patch("sepulchrynscan.checks.requests.get")
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
     def test_prefers_https(self, mock_get):
-        mock_get.return_value = MockResponse({"server": "nginx"})
+        response = MockResponse({"server": "nginx"})
+        mock_get.return_value = response
         headers = _fetch_headers("127.0.0.1", 443)
         assert headers == {"server": "nginx"}
         assert mock_get.call_args[0][0] == "https://127.0.0.1:443/"
+        assert mock_get.call_args.kwargs["allow_redirects"] is False
+        assert mock_get.call_args.kwargs["stream"] is True
+        assert response.closed is True
 
-    @patch("sepulchrynscan.checks.requests.get")
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
     def test_falls_back_to_http(self, mock_get):
         mock_get.side_effect = [
-            Exception("Connection refused"),
+            requests.ConnectionError("Connection refused"),
             MockResponse({"server": "apache"}),
         ]
         headers = _fetch_headers("127.0.0.1", 80)
         assert headers == {"server": "apache"}
         assert mock_get.call_count == 2
 
-    @patch("sepulchrynscan.checks.requests.get")
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
     def test_returns_none_when_both_fail(self, mock_get):
-        mock_get.side_effect = Exception("fail")
+        mock_get.side_effect = requests.ConnectionError("fail")
         assert _fetch_headers("127.0.0.1", 9999) is None
+
+    def test_target_session_ignores_ambient_credentials_and_proxies(self):
+        assert _TARGET_SESSION.trust_env is False
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +242,7 @@ class TestCheckTls:
 
     @patch("sepulchrynscan.checks.socket.create_connection")
     def test_returns_empty_on_connection_failure(self, mock_conn):
-        mock_conn.side_effect = Exception("Connection refused")
+        mock_conn.side_effect = OSError("Connection refused")
         assert _check_tls("10.0.0.1", 443) == []
 
     @patch("sepulchrynscan.checks.socket.create_connection")
@@ -292,21 +321,26 @@ class TestExposedServices:
 
 
 class TestAdminPanels:
-    @patch("sepulchrynscan.checks.requests.get")
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
     def test_flags_admin_panel_on_non_standard_port(self, mock_get):
-        mock_get.return_value = MockResponse(
-            {"content-type": "text/html"}, status_code=200
+        response = MockResponse(
+            {"content-type": "text/html"},
+            status_code=200,
+            body=(
+                "<html><body><form><input name='password'>"
+                "<input name='username'>login</form></body></html>"
+            ),
         )
-        mock_get.return_value.text = (
-            "<html><body><form><input name='password'>"
-            "<input name='username'>login</form></body></html>"
-        )
+        mock_get.return_value = response
         host = Host(ip="10.0.0.1", services=[Service(port=9000, name="http")])
         findings = admin_panels(host)
         assert len(findings) == 1
         assert findings[0].source == FindingSource.ADMIN_PANEL
+        assert mock_get.call_args.kwargs["allow_redirects"] is False
+        assert mock_get.call_args.kwargs["stream"] is True
+        assert response.closed is True
 
-    @patch("sepulchrynscan.checks.requests.get")
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
     def test_ignores_standard_ports(self, mock_get):
         host = Host(
             ip="10.0.0.1",
@@ -319,13 +353,68 @@ class TestAdminPanels:
         assert admin_panels(host) == []
         mock_get.assert_not_called()
 
-    @patch("sepulchrynscan.checks.requests.get")
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
     def test_ignores_non_admin_response(self, mock_get):
         mock_get.return_value = MockResponse(
-            {"content-type": "text/html"}, status_code=200
+            {"content-type": "text/html"},
+            status_code=200,
+            body="<html><body>hello world</body></html>",
         )
-        mock_get.return_value.text = "<html><body>hello world</body></html>"
         host = Host(ip="10.0.0.1", services=[Service(port=9000, name="http")])
+        assert admin_panels(host) == []
+
+    @pytest.mark.parametrize("location", ["/admin/", "http://10.0.0.1:9000/admin/"])
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
+    def test_follows_redirect_within_scanned_service(self, mock_get, location):
+        def respond(url, **_):
+            if url == "http://10.0.0.1:9000/admin":
+                return MockResponse({"location": location}, status_code=301)
+            if url == "http://10.0.0.1:9000/admin/":
+                return MockResponse({}, body="login username password")
+            raise requests.ConnectionError("refused")
+
+        mock_get.side_effect = respond
+        host = Host(ip="10.0.0.1", services=[Service(port=9000, name="http")])
+
+        assert len(admin_panels(host)) == 1
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "http://10.0.0.2:9000/admin/",
+            "http://10.0.0.1:9001/admin/",
+            "http://10.0.0.1:9000@evil.example/",
+            "//evil.example/admin/",
+            "http://10.0.0.1:bad/",
+            "file:///etc/passwd",
+        ],
+    )
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
+    def test_never_follows_redirect_out_of_scope(self, mock_get, location):
+        mock_get.return_value = MockResponse(
+            {"location": location}, status_code=302, body="login username password"
+        )
+        host = Host(ip="10.0.0.1", services=[Service(port=9000, name="http")])
+
+        assert admin_panels(host) == []
+        for call in mock_get.call_args_list:
+            assert urlsplit(call.args[0]).netloc == "10.0.0.1:9000"
+
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
+    def test_redirect_loop_is_bounded(self, mock_get):
+        mock_get.return_value = MockResponse({"location": "/"}, status_code=302)
+        _fetch_headers("10.0.0.1", 9000)
+        assert mock_get.call_count == _MAX_REDIRECTS + 1
+
+    @patch("sepulchrynscan.checks._TARGET_SESSION.get")
+    def test_ignores_admin_markers_beyond_body_limit(self, mock_get):
+        mock_get.return_value = MockResponse(
+            {"content-type": "text/html"},
+            status_code=200,
+            body="x" * _MAX_HTTP_BODY_BYTES + " login username",
+        )
+        host = Host(ip="10.0.0.1", services=[Service(port=9000, name="http")])
+
         assert admin_panels(host) == []
 
 

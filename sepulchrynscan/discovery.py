@@ -21,16 +21,31 @@ from .models import Host, Service
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}")
 
 
+class DiscoveryTimeout(Exception):
+    """Nmap hit the time limit, so nothing is known about the target."""
+
+
 def run(target: str, arguments: str | None = None) -> list[Host]:
     """Run Nmap service + vulners scan against `target`.
 
     Returns an empty list if the target is unreachable or Nmap fails.
     Emits a warning in those cases so the caller can log it.
+
+    Raises DiscoveryTimeout if Nmap exceeds `config.NMAP_TIMEOUT_SEC`, because
+    an empty list would make an unfinished scan look like a clean one.
     """
     scanner = nmap.PortScanner()
     nmap_args = arguments or config.NMAP_ARGS
     try:
-        scanner.scan(hosts=target, arguments=nmap_args)
+        scanner.scan(
+            hosts=target,
+            arguments=nmap_args,
+            timeout=config.NMAP_TIMEOUT_SEC,
+        )
+    except nmap.PortScannerTimeout as exc:
+        raise DiscoveryTimeout(
+            f"Nmap did not finish within {config.NMAP_TIMEOUT_SEC} seconds"
+        ) from exc
     except nmap.PortScannerError as exc:
         warnings.warn(f"Nmap scan failed for {target}: {exc}")
         return []
